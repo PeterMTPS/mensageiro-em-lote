@@ -31,9 +31,17 @@ pub struct Destino {
     pub wid: String,
 }
 
+/// Imagem anexada ao envio (a mensagem vai como legenda).
+pub struct Imagem {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    pub nome: String,
+}
+
 pub struct Lote {
     pub destinos: Vec<Destino>,
     pub mensagem: String,
+    pub imagem: Option<Imagem>,
     pub intervalo_min: f32,
     pub intervalo_max: f32,
 }
@@ -111,8 +119,9 @@ const JS_CONTATOS_MEMORIA: &str = r#"(() => {
 })()"#;
 
 /// Envia direto pelo WhatsApp Web, sem recarregar a página nem mexer na tela.
-/// Argumentos: (número, id interno ou "", texto).
-const JS_ENVIAR: &str = r#"(async (numero, widStr, texto) => {
+/// Argumentos: (número, id interno ou "", texto, comImagem).
+/// Com imagem, usa a que foi carregada antes em `window.__mlImagem` e o texto vira legenda.
+const JS_ENVIAR: &str = r#"(async (numero, widStr, texto, comImagem) => {
   let R, F, Q, Chat, Txt;
   try {
     R = window.require;
@@ -131,12 +140,47 @@ const JS_ENVIAR: &str = r#"(async (numero, widStr, texto) => {
     const r = await prazo(Chat.findOrCreateLatestChat(wid), 20);
     const chat = r && r.chat ? r.chat : r;
     if (!chat || !chat.id) return { ok: false, motivo: 'não consegui abrir a conversa' };
-    await prazo(Txt.sendTextMsgToChat(chat, texto, {}), 30);
+    if (comImagem) {
+      let O, P;
+      try { O = R('WAWebMediaOpaqueData'); P = R('WAWebPrepRawMedia'); } catch (e) { return { indisponivel: String(e) }; }
+      const arq = window.__mlImagem;
+      if (!arq) return { ok: false, motivo: 'a imagem não foi carregada' };
+      const opaco = await O.createFromData(arq, arq.type);
+      const prep = P.prepRawMedia(opaco, {});
+      await prazo(prep.waitForPrep(), 60);
+      await prazo(prep.sendToChat({ chat, options: texto ? { caption: texto } : {} }), 120);
+    } else {
+      await prazo(Txt.sendTextMsgToChat(chat, texto, {}), 30);
+    }
     return { ok: true };
   } catch (e) {
     return { ok: false, motivo: String(e && e.message || e).slice(0, 200) };
   }
 })"#;
+
+/// Guarda a imagem do envio na página (uma vez por envio). Argumentos: (base64, tipo, nome).
+const JS_CARREGAR_IMAGEM: &str = r#"((b64, tipo, nome) => {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  window.__mlImagem = new File([bytes], nome, { type: tipo });
+  return bytes.length;
+})"#;
+
+/// Codifica bytes em base64 (para passar a imagem ao navegador).
+fn base64(dados: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(dados.len().div_ceil(3) * 4);
+    for bloco in dados.chunks(3) {
+        let b = [bloco[0], *bloco.get(1).unwrap_or(&0), *bloco.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        s.push(T[(n >> 18) as usize & 63] as char);
+        s.push(T[(n >> 12) as usize & 63] as char);
+        s.push(if bloco.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        s.push(if bloco.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    s
+}
 
 /// Lê a tabela de contatos que o próprio WhatsApp Web guarda no navegador.
 const JS_CONTATOS: &str = r#"new Promise((ok, falha) => {
@@ -343,6 +387,23 @@ impl Trabalhador {
         let mut enviados = 0;
         self.log(format!("Iniciando envio para {total} contato(s)..."));
 
+        let com_imagem = lote.imagem.is_some();
+        if let Some(img) = &lote.imagem {
+            let args = serde_json::to_string(&(base64(&img.bytes), &img.mime, &img.nome)).unwrap_or_default();
+            let args = &args[1..args.len() - 1];
+            let r = self.nav().and_then(|n| n.js(&format!("{JS_CARREGAR_IMAGEM}({args})")));
+            match r {
+                Ok(v) if v.as_u64() == Some(img.bytes.len() as u64) => {
+                    self.log(format!("Imagem \"{}\" pronta para enviar.", img.nome));
+                }
+                Ok(_) | Err(_) => {
+                    self.log("ERRO: não consegui carregar a imagem no WhatsApp. Envio não iniciado.");
+                    self.emitir(Evento::FimEnvio);
+                    return;
+                }
+            }
+        }
+
         for (i, d) in lote.destinos.iter().enumerate() {
             if self.parar.load(Ordering::Relaxed) {
                 self.log("Envio interrompido.");
@@ -350,7 +411,7 @@ impl Trabalhador {
             }
             let rotulo = if d.nome.is_empty() { format!("+{}", d.numero) } else { d.nome.clone() };
             let texto = personalizar(&lote.mensagem, &d.nome);
-            match self.enviar_um(d, &texto) {
+            match self.enviar_um(d, &texto, com_imagem) {
                 Ok(()) => {
                     enviados += 1;
                     self.log(format!("[{}/{total}] Enviado: {rotulo}", i + 1));
@@ -394,9 +455,9 @@ impl Trabalhador {
         }
     }
 
-    fn enviar_um(&mut self, d: &Destino, texto: &str) -> Result<(), Falha> {
-        let args = serde_json::to_string(&(&d.numero, &d.wid, texto)).unwrap_or_default();
-        let args = &args[1..args.len() - 1]; // [a,b,c] -> a,b,c
+    fn enviar_um(&mut self, d: &Destino, texto: &str, com_imagem: bool) -> Result<(), Falha> {
+        let args = serde_json::to_string(&(&d.numero, &d.wid, texto, com_imagem)).unwrap_or_default();
+        let args = &args[1..args.len() - 1]; // [a,b,c,d] -> a,b,c,d
         let r = self
             .nav()
             .and_then(|n| n.js(&format!("{JS_ENVIAR}({args})")))
@@ -405,6 +466,11 @@ impl Trabalhador {
             return Ok(());
         }
         if r.get("indisponivel").is_some() {
+            if com_imagem {
+                return Err(Falha::Geral(
+                    "o WhatsApp Web mudou e o envio de imagem parou de funcionar; envie só texto por enquanto".into(),
+                ));
+            }
             // O WhatsApp Web mudou por dentro: usa o método antigo (abre a conversa pela tela).
             return self.enviar_um_pela_tela(&d.numero, texto);
         }
@@ -523,6 +589,16 @@ impl Sorteio {
 mod testes {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn codifica_base64() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64(&[0xff, 0xfe, 0x00]), "//4A");
+    }
 
     #[test]
     fn monta_contatos_sem_grupos_e_sem_repetidos() {

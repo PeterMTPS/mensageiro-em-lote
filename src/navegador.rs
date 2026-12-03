@@ -132,7 +132,8 @@ impl Navegador {
         let url_ws = alvo["webSocketDebuggerUrl"].as_str().ok_or("aba sem endereço de depuração")?;
 
         let stream = TcpStream::connect(("127.0.0.1", porta)).map_err(|e| e.to_string())?;
-        stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
+        // Envio de imagem pode levar mais de um minuto (upload); o script tem seus próprios prazos.
+        stream.set_read_timeout(Some(Duration::from_secs(240))).ok();
         let (ws, _) = tungstenite::client(url_ws, stream).map_err(|e| e.to_string())?;
         let mut n = Navegador { ws, proximo_id: 1 };
         if !alvo["url"].as_str().unwrap_or("").contains("web.whatsapp.com") {

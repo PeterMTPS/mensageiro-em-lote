@@ -34,6 +34,8 @@ pub struct Falhou {
 pub struct Campanha {
     pub data: String,
     pub mensagem: String,
+    /// Nome do arquivo de imagem enviado junto (vazio se só texto).
+    pub imagem: String,
     pub total: usize,
     pub enviados: usize,
     pub falhas: Vec<Falhou>,
@@ -50,6 +52,8 @@ pub struct Dados {
     /// Números adicionados à mão (que não estão nos contatos do WhatsApp).
     pub avulsos: BTreeMap<String, String>,
     pub mensagem: String,
+    /// Caminho da imagem anexada à mensagem atual, se houver.
+    pub imagem: Option<String>,
     pub intervalo_min: f32,
     pub intervalo_max: f32,
     /// Usuário marcou "não mostrar as instruções ao abrir".
@@ -79,6 +83,7 @@ impl Default for Dados {
             ultimo_envio: BTreeMap::new(),
             avulsos: BTreeMap::new(),
             mensagem: String::new(),
+            imagem: None,
             intervalo_min: 4.0,
             intervalo_max: 8.0,
             ocultar_ajuda: false,

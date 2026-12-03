@@ -7,6 +7,7 @@ mod navegador;
 mod whatsapp;
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -16,9 +17,21 @@ use eframe::egui::{self, Color32, RichText};
 
 use contatos::{chave_busca, formatar_numero, normalizar_numero, personalizar};
 use dados::{Campanha, Dados, Falhou, Lista, Modelo, agora, data_br, data_curta};
-use whatsapp::{Comando, ContatoWa, Destino, Estado, Evento, Lote};
+use whatsapp::{Comando, ContatoWa, Destino, Estado, Evento, Imagem, Lote};
 
 const TITULO: &str = "Mensageiro em Lote";
+/// O WhatsApp aceita imagens de até 16 MB.
+const LIMITE_IMAGEM: u64 = 16 * 1024 * 1024;
+
+/// Tipo (MIME) da imagem pela extensão; `None` se não for aceita.
+fn tipo_imagem(p: &Path) -> Option<&'static str> {
+    match p.extension()?.to_str()?.to_lowercase().as_str() {
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
 const VERDE: Color32 = Color32::from_rgb(37, 180, 100);
 const LARANJA: Color32 = Color32::from_rgb(230, 150, 30);
 const VERMELHO: Color32 = Color32::from_rgb(220, 70, 70);
@@ -89,6 +102,7 @@ struct App {
 
 impl App {
     fn novo(ctx: &egui::Context) -> Self {
+        egui_extras::install_image_loaders(ctx);
         let (dados, aviso) = Dados::carregar();
         let parar = Arc::new(AtomicBool::new(false));
         let c = ctx.clone();
@@ -231,7 +245,52 @@ impl App {
         }
     }
 
+    /// Caminho da imagem anexada, se existir e for de um tipo aceito.
+    fn imagem_atual(&self) -> Option<PathBuf> {
+        let p = PathBuf::from(self.dados.imagem.as_ref()?);
+        (p.is_file() && tipo_imagem(&p).is_some()).then_some(p)
+    }
+
+    fn escolher_imagem(&mut self) {
+        let Some(p) = rfd::FileDialog::new()
+            .set_title("Escolha a imagem para enviar")
+            .add_filter("Imagens (JPG, PNG, WEBP)", &["jpg", "jpeg", "png", "webp"])
+            .pick_file()
+        else {
+            return;
+        };
+        let tamanho = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        if tamanho > LIMITE_IMAGEM {
+            self.aviso = Some(format!(
+                "A imagem tem {:.1} MB. O limite é {} MB; diminua a imagem e tente de novo.",
+                tamanho as f64 / 1_048_576.0,
+                LIMITE_IMAGEM / 1_048_576
+            ));
+            return;
+        }
+        if tipo_imagem(&p).is_none() {
+            self.aviso = Some("Tipo de arquivo não aceito. Use JPG, PNG ou WEBP.".into());
+            return;
+        }
+        self.dados.imagem = Some(p.display().to_string());
+        self.sujo = true;
+    }
+
     fn iniciar_envio(&mut self) {
+        let imagem = match self.imagem_atual() {
+            Some(p) => match std::fs::read(&p) {
+                Ok(bytes) => Some(Imagem {
+                    bytes,
+                    mime: tipo_imagem(&p).unwrap_or("image/jpeg").to_string(),
+                    nome: p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or("imagem.jpg".into()),
+                }),
+                Err(e) => {
+                    self.aviso = Some(format!("Não consegui ler a imagem: {e}"));
+                    return;
+                }
+            },
+            None => None,
+        };
         let destinos: Vec<Destino> = self
             .todos
             .iter()
@@ -245,6 +304,7 @@ impl App {
         self.campanha = Some(Campanha {
             data: agora(),
             mensagem: self.dados.mensagem.clone(),
+            imagem: imagem.as_ref().map(|i| i.nome.clone()).unwrap_or_default(),
             total: destinos.len(),
             enviados: 0,
             falhas: Vec::new(),
@@ -256,6 +316,7 @@ impl App {
         let lote = Lote {
             destinos,
             mensagem: self.dados.mensagem.clone(),
+            imagem,
             intervalo_min: self.dados.intervalo_min.min(self.dados.intervalo_max),
             intervalo_max: self.dados.intervalo_max.max(self.dados.intervalo_min),
         };
@@ -521,19 +582,66 @@ impl App {
             }
         });
 
+        // ---------- Imagem anexada ----------
+        let imagem = self.imagem_atual();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Imagem:");
+            let texto_botao = if imagem.is_some() { "Trocar imagem..." } else { "Anexar imagem..." };
+            if ui
+                .button(texto_botao)
+                .on_hover_text("Foto, tabela de preços, promoção... O texto acima vai como legenda.")
+                .clicked()
+            {
+                self.escolher_imagem();
+            }
+            match (&imagem, &self.dados.imagem) {
+                (Some(p), _) => {
+                    let nome = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    let mb = std::fs::metadata(p).map(|m| m.len() as f64 / 1_048_576.0).unwrap_or(0.0);
+                    ui.label(RichText::new(format!("{nome} ({mb:.1} MB)")).strong());
+                    if ui.button("Remover").clicked() {
+                        self.dados.imagem = None;
+                        self.sujo = true;
+                    }
+                }
+                (None, Some(caminho)) => {
+                    ui.colored_label(VERMELHO, format!("Imagem não encontrada: {caminho}"));
+                    if ui.button("Remover").clicked() {
+                        self.dados.imagem = None;
+                        self.sujo = true;
+                    }
+                }
+                (None, None) => {
+                    ui.label(RichText::new("nenhuma (opcional)").weak());
+                }
+            }
+        });
+        let imagem = self.imagem_atual();
+
         let exemplo = self
             .todos
             .iter()
             .find(|c| self.selecionados.contains(&c.numero))
             .map(|c| (if c.salvo { c.nome.clone() } else { String::new() }, formatar_numero(&c.numero)));
         if let Some((nome, num)) = exemplo {
-            if !self.dados.mensagem.trim().is_empty() {
+            if !self.dados.mensagem.trim().is_empty() || imagem.is_some() {
                 ui.add_space(4.0);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let quem = if nome.is_empty() { num } else { nome.clone() };
                     ui.label(RichText::new(format!("Prévia para {quem}:")).weak());
-                    ui.label(personalizar(&self.dados.mensagem, &nome));
+                    if let Some(p) = &imagem {
+                        ui.add(
+                            egui::Image::new(format!("file://{}", p.display()))
+                                .max_height(150.0)
+                                .max_width(260.0)
+                                .corner_radius(6.0),
+                        );
+                    }
+                    let texto = personalizar(&self.dados.mensagem, &nome);
+                    if !texto.trim().is_empty() {
+                        ui.label(texto);
+                    }
                 });
             }
         }
@@ -558,7 +666,8 @@ impl App {
         ui.heading("3. Envie");
         ui.horizontal(|ui| {
             let n = self.selecionados.len();
-            let pode = self.estado == Estado::Conectado && !self.enviando && n > 0 && !self.dados.mensagem.trim().is_empty();
+            let tem_conteudo = !self.dados.mensagem.trim().is_empty() || self.imagem_atual().is_some();
+            let pode = self.estado == Estado::Conectado && !self.enviando && n > 0 && tem_conteudo;
             let botao = egui::Button::new(RichText::new(format!("Enviar para {n} contato(s)")).size(16.0).strong())
                 .min_size(egui::vec2(220.0, 34.0));
             let r = ui.add_enabled(pode, botao);
@@ -571,7 +680,7 @@ impl App {
                 } else if n == 0 {
                     "Marque pelo menos um contato."
                 } else {
-                    "Escreva a mensagem."
+                    "Escreva a mensagem ou anexe uma imagem."
                 };
                 ui.label(RichText::new(motivo).weak());
             }
@@ -689,6 +798,9 @@ impl App {
                         ui.colored_label(cor, format!("{} de {} enviada(s)", c.enviados, c.total));
                     });
                     let resumo: String = c.mensagem.chars().take(120).collect();
+                    if !c.imagem.is_empty() {
+                        ui.label(format!("Com imagem: {}", c.imagem));
+                    }
                     ui.label(RichText::new(if c.mensagem.chars().count() > 120 { format!("{resumo}...") } else { resumo }).weak());
                     ui.horizontal(|ui| {
                         if ui.button("Usar esta mensagem").clicked() {
@@ -784,6 +896,7 @@ impl App {
                     titulo(ui, "3. Escrever a mensagem");
                     item(ui, "Escreva o texto ou escolha um modelo pronto. Dá para salvar seus próprios modelos.");
                     item(ui, "{nome} e {primeiro_nome} são trocados pelo nome de cada cliente. Confira a prévia antes de enviar.");
+                    item(ui, "Para mandar uma foto (promoção, tabela de preços, catálogo), clique em \"Anexar imagem\". O texto vai como legenda da imagem.");
 
                     titulo(ui, "4. Enviar");
                     item(ui, "Clique em \"Enviar\" e confirme. Dá para usar o WhatsApp normalmente durante o envio.");
@@ -832,7 +945,8 @@ impl App {
 
     fn janela_confirmacao(&mut self, ctx: &egui::Context) {
         let n = self.selecionados.len();
-        let media = (self.dados.intervalo_min + self.dados.intervalo_max) / 2.0 + 1.0;
+        let envio = if self.imagem_atual().is_some() { 4.0 } else { 1.0 };
+        let media = (self.dados.intervalo_min + self.dados.intervalo_max) / 2.0 + envio;
         let segundos = n as f32 * media;
         let tempo = if segundos < 90.0 {
             format!("cerca de {segundos:.0} segundos")
@@ -844,7 +958,8 @@ impl App {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(RichText::new(format!("Enviar a mensagem para {n} contato(s)?")).strong());
+                let o_que = if self.imagem_atual().is_some() { "a imagem e a mensagem" } else { "a mensagem" };
+                ui.label(RichText::new(format!("Enviar {o_que} para {n} contato(s)?")).strong());
                 ui.label(format!("Tempo estimado: {tempo}."));
                 ui.label("Você pode usar o WhatsApp enquanto isso; só não feche a janela do WhatsApp do app.");
                 ui.add_space(6.0);

@@ -38,6 +38,8 @@ Ela aparece toda vez, até marcar "Não mostrar ao abrir o app"; o botão
 2. **Escreva a mensagem** ou escolha um **modelo** (dá para salvar os seus).
    `{nome}` e `{primeiro_nome}` viram o nome de cada contato. A prévia mostra
    como fica para o primeiro marcado.
+   - **Anexar imagem** (opcional): manda uma foto (JPG, PNG ou WEBP, até 16 MB)
+     junto, com o texto como legenda. Dá para enviar só a imagem, sem texto.
 3. **Envie** e confirme. As mensagens saem direto pelo WhatsApp Web, sem recarregar
    a página e sem mexer na tela: dá para usar o WhatsApp normalmente durante o envio
    (na própria janela, no celular ou no app do computador). Só não feche a janela
@@ -74,7 +76,8 @@ O app abre o Chrome/Edge com um perfil próprio e controla a aba do WhatsApp Web
 Chrome DevTools Protocol (só em `127.0.0.1`). Os contatos são lidos da memória do
 WhatsApp Web e as mensagens são enviadas pelas funções internas dele, sem recarregar a
 página. Se essas funções mudarem, o app volta para o método reserva (abre a conversa por
-link e aperta Enter).
+link e aperta Enter) — isso vale só para texto: o envio de imagem depende das funções
+internas e, se elas mudarem, o app avisa para enviar só texto.
 
 | Arquivo | Responsabilidade |
 | --- | --- |
