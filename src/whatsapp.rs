@@ -144,11 +144,18 @@ const JS_ENVIAR: &str = r#"(async (numero, widStr, texto, comImagem) => {
       let O, P;
       try { O = R('WAWebMediaOpaqueData'); P = R('WAWebPrepRawMedia'); } catch (e) { return { indisponivel: String(e) }; }
       const arq = window.__mlImagem;
-      if (!arq) return { ok: false, motivo: 'a imagem não foi carregada' };
-      const opaco = await O.createFromData(arq, arq.type);
+      if (!arq) return { ok: false, semImagem: true, motivo: 'a imagem não foi carregada' };
+      const opaco = await prazo(O.createFromData(arq, arq.type), 30);
       const prep = P.prepRawMedia(opaco, {});
-      await prazo(prep.waitForPrep(), 60);
-      await prazo(prep.sendToChat({ chat, options: texto ? { caption: texto } : {} }), 120);
+      const md = await prazo(prep.waitForPrep(), 60);
+      const opcoes = { type: (md && md.type) || 'image', addEvenWhilePreparing: false };
+      if (texto) opcoes.caption = texto;
+      // Devolve { messageSendResult: 'OK' | 'ERROR_UPLOAD' | ... }; não lança erro quando falha.
+      const res = await prazo(prep.sendToChat({ chat, options: opcoes }), 180);
+      const st = res && res.messageSendResult;
+      if (String(st) !== 'OK') {
+        return { ok: false, motivo: 'o WhatsApp não aceitou a imagem (' + (st || 'sem resposta') + ')' };
+      }
     } else {
       await prazo(Txt.sendTextMsgToChat(chat, texto, {}), 30);
     }
@@ -158,14 +165,23 @@ const JS_ENVIAR: &str = r#"(async (numero, widStr, texto, comImagem) => {
   }
 })"#;
 
-/// Guarda a imagem do envio na página (uma vez por envio). Argumentos: (base64, tipo, nome).
-const JS_CARREGAR_IMAGEM: &str = r#"((b64, tipo, nome) => {
+/// A imagem vai para a página em pedaços (fotos grandes não cabem bem numa mensagem só):
+/// INICIO, várias PARTE(base64) e FIM(tipo, nome), que monta `window.__mlImagem`.
+const JS_IMAGEM_INICIO: &str = "(() => { window.__mlPartes = []; delete window.__mlImagem; return true; })()";
+const JS_IMAGEM_PARTE: &str = r#"((b64) => {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  window.__mlImagem = new File([bytes], nome, { type: tipo });
+  window.__mlPartes.push(bytes);
   return bytes.length;
 })"#;
+const JS_IMAGEM_FIM: &str = r#"((tipo, nome) => {
+  window.__mlImagem = new File(window.__mlPartes, nome, { type: tipo });
+  delete window.__mlPartes;
+  return window.__mlImagem.size;
+})"#;
+/// Bytes por pedaço (múltiplo de 3, para cada pedaço virar base64 completo).
+const PEDACO_IMAGEM: usize = 768 * 1024;
 
 /// Codifica bytes em base64 (para passar a imagem ao navegador).
 fn base64(dados: &[u8]) -> String {
@@ -237,6 +253,8 @@ enum Falha {
     Contato(String),
     /// A janela do WhatsApp fechou ou desconectou; interrompe o envio.
     Geral(String),
+    /// A página recarregou e perdeu a imagem carregada; dá para carregar de novo.
+    SemImagem,
 }
 
 impl Trabalhador {
@@ -389,15 +407,17 @@ impl Trabalhador {
 
         let com_imagem = lote.imagem.is_some();
         if let Some(img) = &lote.imagem {
-            let args = serde_json::to_string(&(base64(&img.bytes), &img.mime, &img.nome)).unwrap_or_default();
-            let args = &args[1..args.len() - 1];
-            let r = self.nav().and_then(|n| n.js(&format!("{JS_CARREGAR_IMAGEM}({args})")));
-            match r {
-                Ok(v) if v.as_u64() == Some(img.bytes.len() as u64) => {
-                    self.log(format!("Imagem \"{}\" pronta para enviar.", img.nome));
-                }
-                Ok(_) | Err(_) => {
-                    self.log("ERRO: não consegui carregar a imagem no WhatsApp. Envio não iniciado.");
+            match self.carregar_imagem(img) {
+                Ok(()) => self.log(format!(
+                    "Imagem \"{}\" ({:.1} MB) pronta para enviar.",
+                    img.nome,
+                    img.bytes.len() as f64 / 1_048_576.0
+                )),
+                Err(e) => {
+                    self.log(format!("ERRO: não consegui carregar a imagem no WhatsApp ({e}). Envio não iniciado."));
+                    if e.contains("janela fechada") {
+                        self.nav = None;
+                    }
                     self.emitir(Evento::FimEnvio);
                     return;
                 }
@@ -411,7 +431,18 @@ impl Trabalhador {
             }
             let rotulo = if d.nome.is_empty() { format!("+{}", d.numero) } else { d.nome.clone() };
             let texto = personalizar(&lote.mensagem, &d.nome);
-            match self.enviar_um(d, &texto, com_imagem) {
+            let mut r = self.enviar_um(d, &texto, com_imagem);
+            // A página recarregou no meio do envio e perdeu a imagem: carrega de novo e tenta outra vez.
+            if let (Err(Falha::SemImagem), Some(img)) = (&r, &lote.imagem) {
+                r = match self.carregar_imagem(img) {
+                    Ok(()) => self.enviar_um(d, &texto, com_imagem),
+                    Err(e) => Err(Falha::Contato(format!("não consegui recarregar a imagem ({e})"))),
+                };
+            }
+            if let Err(Falha::SemImagem) = r {
+                r = Err(Falha::Contato("a imagem sumiu da página do WhatsApp".into()));
+            }
+            match r {
                 Ok(()) => {
                     enviados += 1;
                     self.log(format!("[{}/{total}] Enviado: {rotulo}", i + 1));
@@ -421,6 +452,7 @@ impl Trabalhador {
                     self.log(format!("[{}/{total}] NÃO enviado: {rotulo} — {motivo}", i + 1));
                     self.emitir(Evento::Falhou { numero: d.numero.clone(), motivo });
                 }
+                Err(Falha::SemImagem) => unreachable!("tratado acima"),
                 Err(Falha::Geral(motivo)) => {
                     self.log(format!("Envio interrompido: {motivo}"));
                     self.emitir(Evento::Falhou { numero: d.numero.clone(), motivo: motivo.clone() });
@@ -445,6 +477,25 @@ impl Trabalhador {
         self.emitir(Evento::FimEnvio);
     }
 
+    /// Passa a imagem para a página do WhatsApp, em pedaços, e confere o tamanho no fim.
+    fn carregar_imagem(&mut self, img: &Imagem) -> Result<(), String> {
+        let nav = self.nav()?;
+        nav.js(JS_IMAGEM_INICIO)?;
+        for pedaco in img.bytes.chunks(PEDACO_IMAGEM) {
+            let arg = serde_json::to_string(&base64(pedaco)).map_err(|e| e.to_string())?;
+            let n = nav.js(&format!("{JS_IMAGEM_PARTE}({arg})"))?;
+            if n.as_u64() != Some(pedaco.len() as u64) {
+                return Err(format!("pedaço chegou com {n} bytes em vez de {}", pedaco.len()));
+            }
+        }
+        let args = serde_json::to_string(&(&img.mime, &img.nome)).map_err(|e| e.to_string())?;
+        let total = nav.js(&format!("{JS_IMAGEM_FIM}({})", &args[1..args.len() - 1]))?;
+        if total.as_u64() != Some(img.bytes.len() as u64) {
+            return Err(format!("chegaram {total} bytes de {}", img.bytes.len()));
+        }
+        Ok(())
+    }
+
     /// Roda um script; erro de conexão interrompe, erro do script (página
     /// no meio de um recarregamento) vira `null` para a próxima tentativa.
     fn js_tolerante(&mut self, codigo: &str) -> Result<Value, Falha> {
@@ -464,6 +515,9 @@ impl Trabalhador {
             .map_err(|e| if e.contains("janela fechada") { Falha::Geral(e) } else { Falha::Contato(e) })?;
         if r["ok"].as_bool() == Some(true) {
             return Ok(());
+        }
+        if r["semImagem"].as_bool() == Some(true) {
+            return Err(Falha::SemImagem);
         }
         if r.get("indisponivel").is_some() {
             if com_imagem {
